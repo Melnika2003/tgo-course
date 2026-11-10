@@ -1,5 +1,4 @@
-"""Лабораторная 2: токены, векторы и поиск.
-
+"""
 Запуск из любой папки: python /path/to/lab02/run.py [--fast].
 """
 import argparse
@@ -55,7 +54,7 @@ def save_json(name, value):
 def train_bpe(counts, num_merges, min_frequency=2):
     """Классический BPE: частоты пар взвешены частотами слов.
 
-    Индекс pair -> номера слов позволяет обновлять только затронутые слова.
+    Индекс pair  и далее номера слов позволяет обновлять только затронутые слова.
     При равных частотах выбирается лексикографически первая пара.
     """
     vocabulary = [list(word) + ["</w>"] for word in sorted(counts) if counts[word] >= min_frequency]
@@ -227,7 +226,7 @@ class SearchIndex:
             raise ValueError("k должен быть от 1 до числа абзацев")
         vector = self.encode_query([query])[0]
         scores = self.vectors @ vector
-        # При равенстве оценок меньший id идёт первым.
+        # При равенстве оценок меньший id идёт первым!!!
         order = sorted(range(len(scores)), key=lambda i: (-float(scores[i]), i))[:k]
         return [self.paragraphs[i]["id"] for i in order]
 
@@ -293,6 +292,101 @@ def run_search(corpus, fast, attention_callback=None):
     print(f"Recall@5: {recall}", flush=True)
 
 
+SENTENCE = "Врач осмотрел пациента и сказал, что его анализы готовы."
+INSTRUCTION = "Отвечай только по-русски и в конце каждого ответа ставь слово КОНЕЦ."
+
+
+def span_positions(text, word, offsets):
+    start = text.index(word)
+    end = start + len(word)
+    return [i for i, (left, right) in enumerate(offsets) if left < end and right > start]
+
+
+def run_attention(model, device, corpus, fast):
+    import csv
+    import torch
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    tokenizer = get_tokenizer()
+    encoding = tokenizer(SENTENCE, add_special_tokens=False, return_offsets_mapping=True,
+                         return_tensors="pt")
+    offsets = encoding.pop("offset_mapping")[0].tolist()
+    pronoun = span_positions(SENTENCE, "его", offsets)
+    antecedent = span_positions(SENTENCE, "пациента", offsets)
+    with torch.inference_mode():
+        output = model(**encoding.to(device), output_attentions=True, use_cache=False)
+    candidates = []
+    for layer, attention in enumerate(output.attentions):
+        rows = attention[0, :, pronoun[-1], :].float().cpu()
+        for head, row in enumerate(rows):
+            candidates.append((float(row[antecedent].sum()), layer, head, row.tolist()))
+    share, layer, head, weights = max(candidates, key=lambda x: x[0])
+    ids = encoding.input_ids[0].tolist()
+    tokens = [tokenizer.decode([i]) for i in ids]
+    save_json("attention_map.json", {
+        "sentence": SENTENCE, "tokens": tokens, "pronoun_pos": pronoun,
+        "antecedent_pos": antecedent, "best_layer": layer, "best_head": head,
+        "weights": weights, "share_on_antecedent": share,
+    })
+    del output, candidates
+    fig, ax = plt.subplots(figsize=(12, 4.5))
+    colors = ["#d8753e" if i in antecedent else "#417cac" for i in range(len(tokens))]
+    ax.bar(range(len(tokens)), weights, color=colors)
+    ax.set_xticks(range(len(tokens)), tokens, rotation=55, ha="right")
+    ax.set_ylabel("Вес внимания")
+    ax.set_title(f"«его» → «пациента»: слой {layer}, голова {head}; доля {share:.3f}")
+    fig.tight_layout()
+    fig.savefig(ARTIFACTS / "attention_map.png", dpi=160)
+    plt.close(fig)
+    print(f"Внимание: слой {layer}, голова {head}, доля {share:.6f}", flush=True)
+
+    # Фиксированный наполнитель из демонстрации лекции 2:
+    # нормализованные русские слова с позициями 20000:30000.
+    # Отдельная токенизация префикса сохраняет его одинаковым для всех длин.
+    prefix_ids = tokenizer(INSTRUCTION + "\n", add_special_tokens=False)["input_ids"]
+    filler = " ".join(words(corpus)[20000:30000])
+    filler_ids = tokenizer(filler, add_special_tokens=False)["input_ids"]
+    instruction_pos = list(range(1, len(prefix_ids)))
+    rows = []
+    for length in ((64, 256, 768) if fast else (128, 512, 1024)):
+        ids = prefix_ids + filler_ids[:length - len(prefix_ids)]
+        inputs = torch.tensor([ids], device=device)
+        assert inputs.shape[1] == length
+        last_rows = []
+
+        def collect_last_row(original_forward):
+            def forward(*arguments, **kwargs):
+                hidden, attention = original_forward(*arguments, **kwargs)
+                last_rows.append(attention[0, :, -1, :].float().mean(0).cpu())
+                # Возвращаем None до внутреннего сборщика Transformers:
+                # обычный forward_hook срабатывал бы уже после сохранения карты.
+                return hidden, None
+            return forward
+
+        originals = [(block.self_attn, block.self_attn.forward) for block in model.layers]
+        for module, original in originals:
+            module.forward = collect_last_row(original)
+        try:
+            with torch.inference_mode():
+                output = model(input_ids=inputs, output_attentions=True, use_cache=False)
+        finally:
+            for module, original in originals:
+                module.forward = original
+        assert not output.attentions, "Полные карты не должны оставаться в памяти"
+        average = torch.stack(last_rows).mean(0)
+        rows.append({"context_len": length, "instruction_len": len(instruction_pos),
+                     "share_on_instruction": float(average[instruction_pos].sum()),
+                     "sink_share": float(average[0]),
+                     "uniform_share": len(instruction_pos) / length})
+        del output, last_rows
+        print(f"Размывание {length}: {rows[-1]}", flush=True)
+    with (ARTIFACTS / "dilution.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--fast", action="store_true", help="быстрый режим для CI")
@@ -300,7 +394,8 @@ def main():
     start = time.perf_counter()
     corpus = load_corpus()
     run_tokenization(corpus, args.fast)
-    run_search(corpus, args.fast)
+    run_search(corpus, args.fast, attention_callback=
+               lambda model, device: run_attention(model, device, corpus, args.fast))
     print(f"Готово за {time.perf_counter() - start:.1f} с", flush=True)
 
 
