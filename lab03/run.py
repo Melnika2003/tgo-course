@@ -1,8 +1,10 @@
 import argparse
+import csv
 import json
 import re
 from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 from urllib.request import urlopen
 
 import torch
@@ -25,6 +27,7 @@ N_HEADS = 4
 D_FF = 4 * D_MODEL
 CONTEXT = 128
 SEED = 0
+LR = 1e-3
 
 
 def words(text):
@@ -131,21 +134,105 @@ class TinyDecoder(nn.Module):
         return self.lm_head(self.norm(self.blocks(x)))
 
 
+def select_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def window_loss(model, tokens, starts, offsets):
+    windows = tokens[starts[:, None] + offsets].to(model.token_embedding.weight.device)
+    logits = model(windows[:, :-1])
+    return F.cross_entropy(logits.flatten(0, 1), windows[:, 1:].reshape(-1))
+
+
+@torch.inference_mode()
+def evaluate(model, tokens, offsets):
+    starts = torch.linspace(0, len(tokens) - CONTEXT - 1, 20, dtype=torch.long)
+    model.eval()
+    loss = window_loss(model, tokens, starts, offsets).item()
+    model.train()
+    return loss
+
+
+def train_model(model, train, val, steps, batch, log_every):
+    offsets = torch.arange(CONTEXT + 1)
+    rng = torch.Generator().manual_seed(SEED)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
+    rows = []
+
+    def record(step, train_loss):
+        val_loss = evaluate(model, val, offsets)
+        rows.append((step, train_loss, val_loss))
+        print(f"{step:4d}/{steps}: train={train_loss:.4f} val={val_loss:.4f}", flush=True)
+
+    record(0, evaluate(model, train, offsets))
+    running_loss = 0.0
+    for step in range(1, steps + 1):
+        starts = torch.randint(len(train) - CONTEXT, (batch,), generator=rng)
+        optimizer.zero_grad(set_to_none=True)
+        loss = window_loss(model, train, starts, offsets)
+        loss.backward()
+        optimizer.step()
+        running_loss += loss.item()
+        if step % log_every == 0:
+            record(step, running_loss / log_every)
+            running_loss = 0.0
+    return rows
+
+
+def save_json(name, data):
+    (ARTIFACTS / name).write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--fast", action="store_true", help="быстрый режим")
+    parser.add_argument("--fast", action="store_true", help="200 шагов вместо 2000")
     parser.add_argument("--bpe", type=Path, default=BPE, help="путь к слияниям BPE")
     args = parser.parse_args()
 
+    device = select_device()
+    if device.type == "cpu":
+        torch.set_num_threads(min(8, torch.get_num_threads()))
     torch.manual_seed(SEED)
     tokenizer = BPETokenizer(HERE / args.bpe)
     train, val = prepare_data(tokenizer)
-    model = TinyDecoder(tokenizer)
-    with torch.inference_mode():
-        logits = model(train[:CONTEXT].unsqueeze(0))
-    print(f"Токены: {len(train)} train, {len(val)} val")
-    print(f"Слияния: {len(tokenizer.ranks)}; словарь: {len(tokenizer.tokens)}")
-    print(f"Параметры: {sum(p.numel() for p in model.parameters())}; logits: {tuple(logits.shape)}")
+    model = TinyDecoder(tokenizer).to(device)
+    steps, batch, log_every = (200, 16, 25) if args.fast else (2000, 32, 100)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"{device}: {n_params:,} параметров, {len(train):,}/{len(val):,} токенов", flush=True)
+    started = perf_counter()
+    rows = train_model(model, train, val, steps, batch, log_every)
+    train_minutes = (perf_counter() - started) / 60
+
+    ARTIFACTS.mkdir(exist_ok=True)
+    save_json("tiny_config.json", {
+        "vocab_size": len(tokenizer.tokens),
+        "d_model": D_MODEL,
+        "n_layers": N_LAYERS,
+        "n_heads": N_HEADS,
+        "d_ff": D_FF,
+        "context": CONTEXT,
+        "n_params": n_params,
+        "steps": steps,
+        "batch": batch,
+        "lr": LR,
+        "seed": SEED,
+        "train_tokens": len(train),
+        "val_tokens": len(val),
+        "bpe_merges": len(tokenizer.ranks),
+        "train_minutes": round(train_minutes, 3),
+        "device": str(device),
+    })
+    with (ARTIFACTS / "train_curve.csv").open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(("step", "train_loss", "val_loss"))
+        writer.writerows((step, f"{train_loss:.6f}", f"{val_loss:.6f}")
+                         for step, train_loss, val_loss in rows)
 
 
 if __name__ == "__main__":
