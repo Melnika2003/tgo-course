@@ -28,6 +28,8 @@ D_FF = 4 * D_MODEL
 CONTEXT = 128
 SEED = 0
 LR = 1e-3
+PROMPT = "князь андрей"
+SAMPLE_TEMPERATURE = 0.8
 
 
 def words(text):
@@ -133,6 +135,34 @@ class TinyDecoder(nn.Module):
         x = self.token_embedding(ids) + self.position_embedding(positions)
         return self.lm_head(self.norm(self.blocks(x)))
 
+    @torch.inference_mode()
+    def generate(self, prompt, max_new_tokens, temperature=1.0, top_p=None):
+        if max_new_tokens < 0 or not temperature >= 0:
+            raise ValueError("Число токенов и температура должны быть неотрицательными")
+        if top_p is not None and not 0 < top_p <= 1:
+            raise ValueError("top_p должно быть в интервале (0, 1]")
+        ids = self.tokenizer.encode_words(words(prompt))
+        if not ids:
+            raise ValueError("В затравке должно быть хотя бы одно русское слово")
+        prompt_length = len(ids)
+        device = self.token_embedding.weight.device
+        for _ in range(max_new_tokens):
+            context = torch.tensor([ids[-CONTEXT:]], device=device)
+            logits = self(context)[0, -1].cpu()
+            if temperature == 0:
+                token = logits.argmax().item()
+            elif top_p is not None and top_p < 1:
+                values, indices = (logits / temperature).sort(descending=True)
+                cumulative = values.softmax(dim=0).cumsum(dim=0)
+                keep = torch.searchsorted(cumulative, top_p).item() + 1
+                choice = torch.multinomial(values[:keep].softmax(dim=0), 1)
+                token = indices[choice].item()
+            else:
+                token = torch.multinomial((logits / temperature).softmax(dim=0), 1).item()
+            ids.append(token)
+        new_ids = ids[prompt_length:]
+        return self.tokenizer.decode(new_ids), new_ids
+
 
 def select_device():
     if torch.cuda.is_available():
@@ -157,16 +187,22 @@ def evaluate(model, tokens, offsets):
     return loss
 
 
-def train_model(model, train, val, steps, batch, log_every):
+def train_model(model, train, val, steps, batch, log_every, sample_steps):
     offsets = torch.arange(CONTEXT + 1)
     rng = torch.Generator().manual_seed(SEED)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
     rows = []
+    samples = []
 
     def record(step, train_loss):
         val_loss = evaluate(model, val, offsets)
         rows.append((step, train_loss, val_loss))
         print(f"{step:4d}/{steps}: train={train_loss:.4f} val={val_loss:.4f}", flush=True)
+        if step in sample_steps:
+            model.eval()
+            text, _ = model.generate(PROMPT, 60, temperature=SAMPLE_TEMPERATURE)
+            samples.append({"step": step, "text": f"{PROMPT} {text}".rstrip()})
+            model.train()
 
     record(0, evaluate(model, train, offsets))
     running_loss = 0.0
@@ -180,7 +216,38 @@ def train_model(model, train, val, steps, batch, log_every):
         if step % log_every == 0:
             record(step, running_loss / log_every)
             running_loss = 0.0
-    return rows
+    return rows, samples
+
+
+def first_repeated_four(ids):
+    seen = set()
+    for start in range(len(ids) - 3):
+        four = tuple(ids[start:start + 4])
+        if four in seen:
+            return start
+        seen.add(four)
+    return None
+
+
+def generation_runs(model, max_new_tokens):
+    modes = [
+        ("greedy", 0.0, None),
+        ("t0.7", 0.7, None),
+        ("t1.5", 1.5, None),
+        ("top_p0.9", 1.0, 0.9),
+    ]
+    model.eval()
+    runs = []
+    for name, temperature, top_p in modes:
+        text, ids = model.generate(PROMPT, max_new_tokens, temperature, top_p)
+        run = {
+            "name": name, "temperature": temperature, "top_p": top_p,
+            "text": text, "ids": ids, "n_tokens": len(ids),
+        }
+        if name == "greedy":
+            run["loop_start"] = first_repeated_four(ids)
+        runs.append(run)
+    return runs
 
 
 def save_json(name, data):
@@ -203,11 +270,14 @@ def main():
     train, val = prepare_data(tokenizer)
     model = TinyDecoder(tokenizer).to(device)
     steps, batch, log_every = (200, 16, 25) if args.fast else (2000, 32, 100)
+    sample_steps = {0, 50, 100, steps} if args.fast else {0, 100, 500, steps}
     n_params = sum(p.numel() for p in model.parameters())
     print(f"{device}: {n_params:,} параметров, {len(train):,}/{len(val):,} токенов", flush=True)
     started = perf_counter()
-    rows = train_model(model, train, val, steps, batch, log_every)
+    rows, samples = train_model(model, train, val, steps, batch, log_every, sample_steps)
     train_minutes = (perf_counter() - started) / 60
+    max_new_tokens = 40 if args.fast else 80
+    runs = generation_runs(model, max_new_tokens)
 
     ARTIFACTS.mkdir(exist_ok=True)
     save_json("tiny_config.json", {
@@ -227,6 +297,12 @@ def main():
         "bpe_merges": len(tokenizer.ranks),
         "train_minutes": round(train_minutes, 3),
         "device": str(device),
+    })
+    save_json("samples.json", {
+        "prompt": PROMPT, "temperature": SAMPLE_TEMPERATURE, "samples": samples,
+    })
+    save_json("generation.json", {
+        "model": "tiny", "prompt": PROMPT, "max_new_tokens": max_new_tokens, "runs": runs,
     })
     with (ARTIFACTS / "train_curve.csv").open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)

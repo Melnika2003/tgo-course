@@ -6,13 +6,13 @@
   "d_ff": 512,
   "context": 128,
   "n_params": 1202432,
-  "steps": 200,
-  "batch": 16,
+  "steps": 2000,
+  "batch": 32,
   "lr": 0.001,
   "seed": 0,
   "train_tokens": 752124,
   "val_tokens": 83009,
   "bpe_merges": 1500,
-  "train_minutes": 1.076,
+  "train_minutes": 6.859,
   "device": "cpu"
 }
