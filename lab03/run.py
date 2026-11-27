@@ -82,7 +82,7 @@ def prepare_data(tokenizer):
     train = torch.tensor(tokenizer.encode_words(corpus_words[:split]), dtype=torch.long)
     val = torch.tensor(tokenizer.encode_words(corpus_words[split:]), dtype=torch.long)
     if min(train.numel(), val.numel()) <= CONTEXT:
-        raise ValueError(f"В каждой части корпуса нужно больше {CONTEXT} токенов")
+        raise ValueError(f"В каждой части корпуса нужно больше {CONTEXT} токенов ~")
     return train, val
 
 
