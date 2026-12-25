@@ -1,0 +1,9 @@
+torch>=2.6
+transformers==4.57.6
+peft==0.17.1
+accelerate>=1.0,<2
+datasets==4.4.1
+matplotlib
+psutil
+ipykernel
+nbclient
