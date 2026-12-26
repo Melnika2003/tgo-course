@@ -7,7 +7,7 @@ from transformers import AutoTokenizer
 
 MODEL = "Qwen/Qwen3-0.6B"
 DATASET = "mteb/GeoreviewClassification"
-CACHE = Path(__file__).resolve().parents[2] / ".cache" / "lab04"
+CACHE = Path(__file__).resolve().parents[1] / ".cache" / "lab04"
 SEED = 42
 STARS = range(1, 6)
 SYSTEM = "Определи оценку автора отзыва от 1 до 5 звёзд. 1 — худшая оценка, 5 — лучшая."
@@ -52,7 +52,9 @@ def prompt(tok, text, examples=()):
         messages.append({"role": "user", "content": review + "\nОтветь одной цифрой."})
         if stars is not None:
             messages.append({"role": "assistant", "content": str(stars)})
-    return tok.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False)
+    return tok.apply_chat_template(
+        messages, add_generation_prompt=True, enable_thinking=False, return_dict=False
+    )
 
 
 if __name__ == "__main__":

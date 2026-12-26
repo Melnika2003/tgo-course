@@ -6,7 +6,7 @@ import psutil
 import torch
 from transformers import AutoModelForCausalLM
 
-from stage1_data.reviews import MODEL, model_path
+from lab04.reviews import MODEL, model_path
 
 
 def load_model():

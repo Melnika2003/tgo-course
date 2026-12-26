@@ -1,7 +1,7 @@
 import torch
 from transformers import DynamicCache
 
-from stage1_data.reviews import prompt
+from lab04.reviews import prompt
 
 
 def batches(inputs, device):
@@ -29,7 +29,7 @@ def predict(model, tok, texts, examples=()):
             prefix.append(a)
         prefix = prefix[:-1]
         ids = torch.tensor([prefix], device=model.device)
-        cached = model(ids, use_cache=True, logits_to_keep=1).past_key_values.to_legacy_cache()
+        cached = model(ids, use_cache=True, logits_to_keep=1).past_key_values
 
     done = 0
     for indices in batches(inputs, model.device.type):
@@ -43,7 +43,7 @@ def predict(model, tok, texts, examples=()):
         cache = None
         if prefix:
             cache = DynamicCache((k.expand(n, -1, -1, -1), v.expand(n, -1, -1, -1))
-                                 for k, v in cached)
+                                 for k, v, *_ in cached)
         result = model.generate(
             input_ids=ids, attention_mask=ids.ne(tok.pad_token_id).long(),
             past_key_values=cache, do_sample=False, max_new_tokens=3,

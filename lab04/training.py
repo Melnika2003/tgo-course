@@ -11,8 +11,8 @@ import torch
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
 from transformers import set_seed
 
-from stage1_data.reviews import DATASET, MODEL, SEED, prompt
-from stage2_training.model import load_model, measure
+from lab04.reviews import DATASET, MODEL, SEED, prompt
+from lab04.model import load_model, measure
 
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 MAX_LEN = 256

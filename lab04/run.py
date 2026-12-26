@@ -1,14 +1,18 @@
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 
 from peft import PeftModel
 
-from stage1_data.reviews import DATASET, MODEL, STARS, load_reviews, sample_reviews, tokenizer
-from stage2_training.model import load_model, measure
-from stage3_evaluation.generate import predict
-from stage3_evaluation.metrics import parse, scores
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lab04.reviews import DATASET, MODEL, STARS, load_reviews, sample_reviews, tokenizer
+from lab04.model import load_model, measure
+from lab04.generate import predict
+from lab04.metrics import parse, scores
 
 HERE = Path(__file__).resolve().parent
 ARTIFACTS = HERE / "artifacts"
